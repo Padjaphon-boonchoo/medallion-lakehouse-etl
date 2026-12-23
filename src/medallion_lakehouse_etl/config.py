@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+# Works for editable/dev installs. In a non-editable install (e.g. Docker) this resolves inside
+# site-packages, so set LAKEHOUSE_DIR explicitly there.
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_LAKEHOUSE_DIR = PACKAGE_ROOT / "data" / "lakehouse"
 
@@ -17,6 +19,7 @@ class Settings:
     lakehouse_dir: Path = DEFAULT_LAKEHOUSE_DIR
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.5-flash"
+    api_token: str | None = None
 
     @property
     def bronze_dir(self) -> Path:
@@ -50,8 +53,10 @@ class Settings:
         base_dir = lakehouse_dir_override or (Path(raw_dir) if raw_dir else DEFAULT_LAKEHOUSE_DIR)
         api_key = (api_key_override or os.getenv("GEMINI_API_KEY") or "").strip() or None
         model = os.getenv("LAKEHOUSE_GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+        api_token = (os.getenv("LAKEHOUSE_API_TOKEN") or "").strip() or None
         return cls(
             lakehouse_dir=base_dir,
             gemini_api_key=api_key,
             gemini_model=model,
+            api_token=api_token,
         )

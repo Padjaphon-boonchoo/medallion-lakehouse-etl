@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+import secrets
 from contextlib import asynccontextmanager
 from datetime import date
-from typing import Any
+from typing import Annotated, Any
 
 import duckdb
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from pydantic import BaseModel, Field
 
 from medallion_lakehouse_etl import __version__
@@ -16,33 +18,72 @@ from medallion_lakehouse_etl.lineage import get_lineage_graph, get_pipeline_runs
 from medallion_lakehouse_etl.pipeline import run_backfill
 from medallion_lakehouse_etl.reporter import generate_quality_report
 
+logger = logging.getLogger(__name__)
+
+MIN_START_DATE = date(2000, 1, 1)
+MAX_START_DATE = date(2099, 12, 1)
+MAX_BACKFILL_ORDERS = 50_000  # cap on days * orders_per_day per request
+
 
 class BackfillRequest(BaseModel):
     """Trigger payload for an idempotent multi-day backfill."""
 
-    start_date: date = Field(default=date(2026, 12, 1))
+    start_date: date = Field(default=date(2026, 12, 1), ge=MIN_START_DATE, le=MAX_START_DATE)
     days: int = Field(default=7, ge=1, le=31)
     orders_per_day: int = Field(default=120, ge=10, le=5000)
     anomaly_day_offset: int | None = Field(default=5, ge=0, le=30)
 
 
 def _query_duckdb(settings: Settings, sql: str) -> list[dict[str, Any]]:
+    """Run a read-only query; surface warehouse problems as 503 instead of an empty result."""
     if not settings.warehouse_db.exists():
-        return []
-    conn = duckdb.connect(str(settings.warehouse_db), read_only=True)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Warehouse not initialized yet; run a backfill first.",
+        )
+    try:
+        conn = duckdb.connect(str(settings.warehouse_db), read_only=True)
+    except duckdb.Error as exc:
+        logger.exception("Could not open DuckDB warehouse at %s", settings.warehouse_db)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Warehouse unavailable.") from exc
     try:
         cursor = conn.execute(sql)
         cols = [d[0] for d in cursor.description]
         return [dict(zip(cols, row, strict=True)) for row in cursor.fetchall()]
-    except duckdb.Error:
-        return []
+    except duckdb.Error as exc:
+        logger.exception("DuckDB query failed: %s", sql)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Warehouse query failed.") from exc
     finally:
         conn.close()
+
+
+def _make_token_guard(settings: Settings):
+    """Return a dependency enforcing ``LAKEHOUSE_API_TOKEN`` when it is configured."""
+
+    def guard(
+        authorization: Annotated[str | None, Header()] = None,
+        x_api_token: Annotated[str | None, Header()] = None,
+    ) -> None:
+        expected = settings.api_token
+        if not expected:
+            return
+        supplied = x_api_token
+        if authorization and authorization.lower().startswith("bearer "):
+            supplied = authorization[7:].strip()
+        if not supplied or not secrets.compare_digest(supplied.encode(), expected.encode()):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid API token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    return guard
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure the Medallion Lakehouse FastAPI app."""
     resolved = settings or Settings.from_env()
+    require_token = _make_token_guard(resolved)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -87,8 +128,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def quality_report() -> dict[str, Any]:
         return generate_quality_report(resolved)
 
-    @app.post("/run-backfill", tags=["pipeline"])
+    @app.post("/run-backfill", tags=["pipeline"], dependencies=[Depends(require_token)])
     def trigger_backfill(payload: BackfillRequest) -> dict[str, Any]:
+        if payload.days * payload.orders_per_day > MAX_BACKFILL_ORDERS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"days * orders_per_day must be <= {MAX_BACKFILL_ORDERS}.",
+            )
         if payload.anomaly_day_offset is not None and payload.anomaly_day_offset >= payload.days:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
