@@ -32,6 +32,25 @@ def materialize_gold_marts(settings: Settings) -> GoldMaterializationResult:
             SELECT * FROM read_parquet('{silver_glob}', hive_partitioning=true);
             """
         )
+        # Contracts dedupe within one batch; the same order_id can still be re-delivered in a
+        # later batch_date partition. Gold business marts read this cross-partition view where
+        # the latest event (then latest batch) wins, so re-deliveries are never double-counted.
+        conn.execute(
+            """
+            CREATE OR REPLACE TABLE silver_orders_current AS
+            SELECT * EXCLUDE (_dedup_rank)
+            FROM (
+                SELECT
+                    *,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY order_id
+                        ORDER BY event_ts DESC, _batch_date DESC
+                    ) AS _dedup_rank
+                FROM silver_orders
+            )
+            WHERE _dedup_rank = 1;
+            """
+        )
         conn.execute(
             f"""
             CREATE OR REPLACE TABLE quarantine_orders AS
@@ -55,7 +74,7 @@ def materialize_gold_marts(settings: Settings) -> GoldMaterializationResult:
                     2
                 ) AS net_revenue_thb,
                 ROUND(AVG(CASE WHEN status = 'PAID' THEN amount_thb END), 2) AS avg_order_value_thb
-            FROM silver_orders
+            FROM silver_orders_current
             GROUP BY order_date
             ORDER BY order_date;
             """
@@ -78,7 +97,7 @@ def materialize_gold_marts(settings: Settings) -> GoldMaterializationResult:
                     100.0 * SUM(CASE WHEN status = 'REFUNDED' THEN 1 ELSE 0 END) / COUNT(*),
                     2
                 ) AS refund_rate_pct
-            FROM silver_orders
+            FROM silver_orders_current
             GROUP BY category, region
             ORDER BY net_revenue_thb DESC;
             """
